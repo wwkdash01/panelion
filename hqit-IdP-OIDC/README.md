@@ -44,3 +44,7 @@ MAPS 原有 PostgreSQL 数据库、issuer、用户 id、签名密钥和 Cookie �
 `python -m unittest discover -s tests` 检查密码、客户端认证、重定向和 PKCE 边界。真实数据库登录、跨应用退出、账号停用和角色撤销需在隔离联调环境执行；升级时保留账号、issuer、sub 和数据库备份。
 
 刷新撤销定向集成测试：在专用测试部署设置 `IDP_TEST_ISSUER`、`IDP_TEST_DATABASE_URL` 和 `IDP_TEST_CLIENTS_FILE`（至少两个保密客户端），运行 `python -m unittest discover -s tests -p test_oidc_revocation_integration.py`。测试建立并清理独立账号与会话，不使用既有用户凭据。
+
+### 指定机密客户端的 API 内省
+
+见 [受众配置、升级与验证](API-INTROSPECTION.md)。先迁移到 V7，再启动新版服务。
