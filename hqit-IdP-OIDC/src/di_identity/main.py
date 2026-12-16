@@ -50,10 +50,11 @@ async def protocol_error(request, error):
             status_code=error.status_code,
             headers=error.headers,
         )
-    if request.url.path in ("/token", "/revoke"):
+    if request.url.path in ("/token", "/revoke", "/introspect"):
         code = {
             "INVALID_CLIENT": "invalid_client",
             "INVALID_GRANT": "invalid_grant",
+            "INVALID_SCOPE": "invalid_scope",
             "UNSUPPORTED_GRANT_TYPE": "unsupported_grant_type",
         }.get(str(error.detail), "invalid_request")
         headers = {"WWW-Authenticate": 'Basic realm="hqit IdP"'} if code == "invalid_client" else {}

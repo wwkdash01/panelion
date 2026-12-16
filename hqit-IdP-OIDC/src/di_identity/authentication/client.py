@@ -3,7 +3,7 @@ import secrets
 import re
 from urllib.parse import urlencode
 from fastapi import HTTPException
-from ..configuration import CLIENTS, ISSUER
+from ..configuration import CLIENTS, ISSUER, LOGIN_SCOPES
 
 
 def client_auth(request, form=None):
@@ -18,6 +18,12 @@ def client_auth(request, form=None):
         ):
             return form["client_id"], client
         raise HTTPException(401, "INVALID_CLIENT")
+    return basic_auth(header, CLIENTS)
+
+
+def basic_auth(header, clients):
+    if not header.startswith("Basic "):
+        raise HTTPException(401, "INVALID_CLIENT")
     try:
         from urllib.parse import unquote_plus
 
@@ -25,10 +31,11 @@ def client_auth(request, form=None):
         name, secret = unquote_plus(name), unquote_plus(secret)
     except Exception as error:
         raise HTTPException(401, "INVALID_CLIENT") from error
-    client = CLIENTS.get(name)
+    client = clients.get(name)
     if (
         not client
         or client.get("token_endpoint_auth_method", "client_secret_basic") != "client_secret_basic"
+        or not secret.isascii()
         or not secrets.compare_digest(secret, client.get("secret", ""))
     ):
         raise HTTPException(401, "INVALID_CLIENT")
@@ -46,11 +53,12 @@ def auth_request(query):
         or not re.fullmatch(r"[A-Za-z0-9_-]{43}", q.get("code_challenge", ""))
     ):
         raise HTTPException(400, "PKCE_S256_REQUIRED")
-    if "openid" not in q.get("scope", "").split() or not set(q["scope"].split()) <= {
-        "openid",
-        "profile",
-    }:
+    if not api_grant_allowed(
+        client, q.get("scope", ""), requested_audience(client, q.get("scope", ""))
+    ):
         raise HTTPException(400, "INVALID_SCOPE")
+    if "api_audience" in client and ("resource" in q or "audience" in q):
+        raise HTTPException(400, "INVALID_REQUEST")
     q.setdefault("nonce", "")
     if not q.get("state") or len(urlencode(q)) > 8192:
         raise HTTPException(400, "INVALID_REQUEST")
@@ -61,3 +69,16 @@ def origin(request):
     supplied = request.headers.get("origin")
     if supplied != ISSUER:
         raise HTTPException(403, "ORIGIN_REQUIRED")
+
+
+def requested_audience(client, scope):
+    return client.get("api_audience") if set(scope.split()) - LOGIN_SCOPES else None
+
+
+def api_grant_allowed(client, scope, audience):
+    scopes = set(scope.split())
+    return (
+        "openid" in scopes
+        and scopes - LOGIN_SCOPES <= set(client.get("api_scopes", []))
+        and requested_audience(client, scope) == audience
+    )

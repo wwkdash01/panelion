@@ -32,3 +32,49 @@ KID = hashlib.sha256(
 SECURE = ISSUER.startswith("https://")
 if not SECURE and os.environ.get("IDP_ALLOW_LOCAL_HTTP") != "true":
     raise RuntimeError("HTTPS issuer required")
+
+LOGIN_SCOPES = {"openid", "profile"}
+INTROSPECTORS = (
+    json.loads(Path(os.environ["IDP_INTROSPECTORS_FILE"]).read_text())
+    if os.environ.get("IDP_INTROSPECTORS_FILE")
+    else json.loads(os.environ.get("IDP_INTROSPECTORS_JSON", "{}"))
+)
+
+
+def validate_api_clients(clients, introspectors):
+    import re
+
+    def valid(value):
+        return isinstance(value, str) and bool(re.fullmatch(r"[!-~]+", value))
+
+    for client in clients.values():
+        if "api_audience" not in client and "api_scopes" not in client:
+            continue
+        scopes = client.get("api_scopes")
+        if not (
+            client.get("token_endpoint_auth_method", "client_secret_basic")
+            in ("client_secret_basic", "client_secret_post")
+            and valid(client.get("secret"))
+            and valid(client.get("api_audience"))
+            and isinstance(scopes, list)
+            and scopes
+            and all(valid(s) and '"' not in s and chr(92) not in s for s in scopes)
+            and LOGIN_SCOPES.isdisjoint(scopes)
+        ):
+            raise ValueError("Invalid OIDC API client configuration")
+
+    secrets = [client.get("secret") for client in clients.values()]
+    for name, client in introspectors.items():
+        if not (
+            valid(name)
+            and name not in clients
+            and set(client) == {"secret", "api_audience"}
+            and valid(client["api_audience"])
+            and valid(client["secret"])
+            and client["secret"] not in secrets
+        ):
+            raise ValueError("Invalid introspection client configuration")
+        secrets.append(client["secret"])
+
+
+validate_api_clients(CLIENTS, INTROSPECTORS)

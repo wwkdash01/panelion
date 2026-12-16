@@ -5,11 +5,28 @@ from urllib.parse import urlencode, urlsplit
 import jwt
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
-from ..configuration import CLIENTS, COOKIE, CSRF_COOKIE, ISSUER, KEY, KID, PUBLIC, SECURE
+from ..configuration import (
+    CLIENTS,
+    INTROSPECTORS,
+    COOKIE,
+    CSRF_COOKIE,
+    ISSUER,
+    KEY,
+    KID,
+    PUBLIC,
+    SECURE,
+)
 from ..infrastructure.persistence import connect
 from ..infrastructure.cryptography import b64, digest, now, number
 from ..accounts.application import authenticate
-from ..authentication.client import client_auth, auth_request, origin
+from ..authentication.client import (
+    client_auth,
+    auth_request,
+    origin,
+    api_grant_allowed,
+    requested_audience,
+    basic_auth,
+)
 from .login_ui import page
 
 router = APIRouter()
@@ -39,7 +56,13 @@ def discovery():
         response_types_supported=["code"],
         grant_types_supported=["authorization_code", "refresh_token"],
         code_challenge_methods_supported=["S256"],
-        scopes_supported=["openid", "profile"],
+        scopes_supported=[
+            "openid",
+            "profile",
+            *sorted({scope for c in CLIENTS.values() for scope in c.get("api_scopes", [])}),
+        ],
+        introspection_endpoint=ISSUER + "/introspect",
+        introspection_endpoint_auth_methods_supported=["client_secret_basic"],
         subject_types_supported=["public"],
         id_token_signing_alg_values_supported=["RS256"],
         token_endpoint_auth_methods_supported=sorted(
@@ -69,7 +92,7 @@ def issue_code(account, q, sid):
     code = secrets.token_urlsafe(32)
     with connect() as db:
         db.execute(
-            "INSERT INTO identity_code(digest,account_id,client_id,redirect_uri,challenge,nonce,scope,expires_at,sid) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            "INSERT INTO identity_code(digest,account_id,client_id,redirect_uri,challenge,nonce,scope,expires_at,sid,api_audience) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
             (
                 digest(code),
                 account["id"],
@@ -80,6 +103,7 @@ def issue_code(account, q, sid):
                 q["scope"],
                 now() + 120,
                 sid,
+                requested_audience(CLIENTS[q["client_id"]], q["scope"]),
             ),
         )
     return RedirectResponse(
@@ -182,11 +206,7 @@ async def token(request: Request):
         ).fetchone()
         if not account:
             raise HTTPException(400, "INVALID_GRANT")
-        access = secrets.token_urlsafe(32)
-        db.execute(
-            "INSERT INTO identity_token(digest,account_id,client_id,expires_at,sid) VALUES(%s,%s,%s,%s,%s)",
-            (digest(access), account["id"], client_id, now() + 300, row["sid"]),
-        )
+        access = issue_access(db, row, form)
         refresh_token = (
             secrets.token_urlsafe(48)
             if CLIENTS[client_id].get("token_endpoint_auth_method") != "none"
@@ -194,13 +214,14 @@ async def token(request: Request):
         )
         if refresh_token:
             db.execute(
-                "INSERT INTO identity_oidc_refresh(digest,account_id,client_id,sid,scope,expires_at) VALUES(%s,%s,%s,%s,%s,%s)",
+                "INSERT INTO identity_oidc_refresh(digest,account_id,client_id,sid,scope,api_audience,expires_at) VALUES(%s,%s,%s,%s,%s,%s,%s)",
                 (
                     digest(refresh_token),
                     account["id"],
                     client_id,
                     row["sid"],
                     row["scope"],
+                    row["api_audience"],
                     now() + 28800,
                 ),
             )
@@ -368,25 +389,22 @@ def refresh(client_id, form):
         ).fetchone()
         if not active:
             raise HTTPException(400, "INVALID_GRANT")
-        access = secrets.token_urlsafe(32)
+        access = issue_access(db, row, form)
         renewal = str(form["refresh_token"])
         public = CLIENTS[client_id].get("token_endpoint_auth_method") == "none"
         if public:
             db.execute("DELETE FROM identity_oidc_refresh WHERE digest=%s", (row["digest"],))
             renewal = secrets.token_urlsafe(48)
-        db.execute(
-            "INSERT INTO identity_token(digest,account_id,client_id,expires_at,sid) VALUES(%s,%s,%s,%s,%s)",
-            (digest(access), row["account_id"], client_id, now() + 300, row["sid"]),
-        )
         if public:
             db.execute(
-                "INSERT INTO identity_oidc_refresh(digest,account_id,client_id,sid,scope,expires_at) VALUES(%s,%s,%s,%s,%s,%s)",
+                "INSERT INTO identity_oidc_refresh(digest,account_id,client_id,sid,scope,api_audience,expires_at) VALUES(%s,%s,%s,%s,%s,%s,%s)",
                 (
                     digest(renewal),
                     row["account_id"],
                     client_id,
                     row["sid"],
                     row["scope"],
+                    row["api_audience"],
                     row["expires_at"],
                 ),
             )
@@ -421,3 +439,61 @@ async def revoke(request: Request):
                 (row["account_id"], client_id, row["sid"]),
             )
     return Response(status_code=200)
+
+
+def issue_access(db, row, form):
+    client = CLIENTS[row["client_id"]]
+    if not api_grant_allowed(client, row["scope"], row["api_audience"]):
+        raise HTTPException(400, "INVALID_GRANT")
+    if "api_audience" in client:
+        if "resource" in form or "audience" in form:
+            raise HTTPException(400, "INVALID_REQUEST")
+        if "scope" in form and set(str(form["scope"]).split()) != set(row["scope"].split()):
+            raise HTTPException(400, "INVALID_SCOPE")
+    access = secrets.token_urlsafe(32)
+    db.execute(
+        """INSERT INTO identity_token(digest,account_id,client_id,expires_at,sid,scope,api_audience)
+           VALUES(%s,%s,%s,%s,%s,%s,%s)""",
+        (
+            digest(access),
+            row["account_id"],
+            row["client_id"],
+            now() + 300,
+            row["sid"],
+            row["scope"],
+            row["api_audience"],
+        ),
+    )
+    return access
+
+
+@router.post("/introspect")
+async def introspect(request: Request):
+    _, caller = basic_auth(request.headers.get("authorization", ""), INTROSPECTORS)
+    form = await request.form()
+    token = form.get("token")
+    if not isinstance(token, str) or not token or len(form.getlist("token")) != 1:
+        raise HTTPException(400, "INVALID_REQUEST")
+    with connect() as db:
+        row = db.execute(
+            """SELECT t.account_id,t.sid,t.client_id,t.scope,t.api_audience,t.expires_at
+               FROM identity_token t
+               JOIN identity_account a ON a.id=t.account_id AND a.enabled
+               JOIN identity_session s ON s.sid=t.sid AND s.account_id=t.account_id
+               WHERE t.digest=%s AND t.api_audience=%s AND t.expires_at>%s AND s.expires_at>%s""",
+            (digest(token), caller["api_audience"], now(), now()),
+        ).fetchone()
+    if not row or not api_grant_allowed(
+        CLIENTS.get(row["client_id"], {}), row["scope"] or "", row["api_audience"]
+    ):
+        return {"active": False}
+    return dict(
+        active=True,
+        iss=ISSUER,
+        sub=row["account_id"],
+        sid=row["sid"],
+        aud=row["api_audience"],
+        client_id=row["client_id"],
+        scope=row["scope"],
+        exp=row["expires_at"],
+    )
