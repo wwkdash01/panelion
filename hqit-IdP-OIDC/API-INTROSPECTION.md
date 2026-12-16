@@ -66,3 +66,23 @@ V7 仅扩展字段及长度，可保留。若需完全恢复 V6，使用升级�
 - 仓库根目录使用 Ruff 0.14.6 执行 `ruff check scripts examples hqit-kanban-cli hqit-IdP-OIDC`、
   `ruff format --check scripts examples hqit-IdP-OIDC/src hqit-IdP-OIDC/tests`，
   以及 `python scripts/check_metadata.py` 均通过。未执行其他产品的构建及浏览器套件。
+
+## 原生表单回归
+
+浏览器在 submit 事件之后构造表单数据。提交按钮提前进入 loading 状态时可能被禁用，导致
+decision 缺失，服务器按拒绝处理。9bc5ea7 将忙碌状态移至 formdata 事件，服务端仍仅允许显式 allow。
+统一退出 POST 使用 Origin、CSRF 和会话校验，无需 decision，取消为普通链接。
+
+独立本地测试使用一次性 PostgreSQL 16、V1–V7、amd64 镜像和默认会话 Cookie。仅绑定
+127.0.0.1，IDP_ALLOW_LOCAL_HTTP=true，IDP_TEST_ISSUER 与 IDP_ISSUER 均为实际本地地址。
+登记 console 的 post_logout_redirect_uris 包含发行方地址加 /health/ready，创建测试账号
+click，随机密码通过 IDP_TEST_BROWSER_PASSWORD 提供。配置 IDP_OAUTH_RESOURCES_JSON 如下。
+
+```json
+{"https://resource.test/mcp":{"name":"Test API","scopes":{"test.read":{"en":"Read","zh":"读取"}}}}
+```
+
+测试机安装仓库指定的 Playwright 1.58.0，设置 IDP_TEST_CHROMIUM_CHANNEL=chrome，
+执行 `python -m unittest discover -s tests -p test_consent_browser.py`。测试动态注册一个临时客户端，
+只应在可丢弃的数据库运行。Google Chrome 原生点击实测允许返回 code、取消返回 access_denied，
+无提交按钮也拒绝，三次 state 一致回传。退出页返回应用保留会话，确认退出移除 Cookie。
