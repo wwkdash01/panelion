@@ -70,3 +70,43 @@ class OidcProtocolBoundaryTest(unittest.TestCase):
         self.assertEqual(401, caught.exception.status_code)
         self.assertEqual("INVALID_CLIENT", caught.exception.detail)
         self.assertNotIn("none", discovery()["revocation_endpoint_auth_methods_supported"])
+
+    def test_api_policy_is_explicit_and_bound_to_original_grant(self):
+        from di_identity.configuration import validate_api_clients
+        from di_identity.authentication.client import api_grant_allowed
+
+        scope = "openid api.read"
+        client = CLIENTS["test"]
+        query = dict(self.query, scope=scope)
+        with self.assertRaises(HTTPException):
+            auth_request(query)
+        client.update(api_audience="api", api_scopes=["api.read", "api.write"])
+        validate_api_clients(CLIENTS, {})
+        self.assertEqual(scope, auth_request(query)["scope"])
+        for change in (
+            dict(scope=scope + " extra"),
+            dict(scope="api.read"),
+            dict(resource="other"),
+            dict(audience="other"),
+        ):
+            with self.assertRaises(HTTPException):
+                auth_request(dict(query, **change))
+        for readers in (
+            {"test": dict(secret="reader-secret", api_audience="api")},
+            {"reader": dict(secret=client["secret"], api_audience="api")},
+        ):
+            with self.assertRaises(ValueError):
+                validate_api_clients(CLIENTS, readers)
+        self.assertFalse(api_grant_allowed(client, scope, None))
+        self.assertFalse(api_grant_allowed(client, scope, "previous"))
+        client["api_scopes"] = ["api.write"]
+        self.assertFalse(api_grant_allowed(client, scope, "api"))
+        for changes in (
+            dict(token_endpoint_auth_method="none"),
+            dict(api_scopes=["openid"]),
+            dict(secret=""),
+            dict(api_scopes="api.read"),
+            dict(api_audience=""),
+        ):
+            with self.assertRaises(ValueError):
+                validate_api_clients({"test": dict(client, **changes)}, {})

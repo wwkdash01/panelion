@@ -183,3 +183,120 @@ class OidcRevocationIntegrationTest(unittest.TestCase):
                 "UPDATE identity_session SET expires_at=0 WHERE account_id=%s", (self.account,)
             )
         self.assertEqual((400, {"error": "invalid_grant"}), self.renewal())
+
+    @unittest.skipUnless(os.getenv("IDP_TEST_INTROSPECTORS_FILE"), "requires API configuration")
+    def test_api_introspection(self):
+        from urllib.request import HTTPRedirectHandler, build_opener
+        from urllib.parse import parse_qs, urlsplit
+
+        class StopRedirect(HTTPRedirectHandler):
+            def redirect_request(self, *args):
+                return None
+
+        clients = json.loads(Path(os.environ["IDP_TEST_CLIENTS_FILE"]).read_text())
+        readers = json.loads(Path(os.environ["IDP_TEST_INTROSPECTORS_FILE"]).read_text())
+        name = self.clients[0][0]
+        client = clients[name]
+        audience = client["api_audience"]
+        for matching in (True, False):
+            self.clients.append(
+                next(
+                    (key, r["secret"])
+                    for key, r in readers.items()
+                    if (r["api_audience"] == audience) == matching
+                )
+            )
+        verifier = secrets.token_urlsafe(48)
+        scope = "openid profile " + client["api_scopes"][0]
+        query = dict(
+            client_id=name,
+            redirect_uri=client["redirect_uris"][0],
+            response_type="code",
+            code_challenge_method="S256",
+            state="test",
+            scope=scope,
+            code_challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .decode()
+            .rstrip("="),
+        )
+
+        def exchange(requested):
+            url = self.issuer + "/authorize?" + urlencode(dict(query, scope=requested))
+            request = Request(url, headers={"Cookie": "hqit_idp_sid=" + self.sid})
+            with self.assertRaises(HTTPError) as result:
+                build_opener(StopRedirect).open(request, timeout=5)
+            with result.exception as redirect:
+                self.assertEqual(302, redirect.code)
+                code = parse_qs(urlsplit(redirect.headers["Location"]).query)["code"][0]
+            status, body = self.request(
+                "/token",
+                dict(
+                    grant_type="authorization_code",
+                    code=code,
+                    redirect_uri=query["redirect_uri"],
+                    code_verifier=verifier,
+                ),
+            )
+            self.assertEqual(200, status)
+            return body
+
+        def inspect(token, reader=2):
+            return self.request("/introspect", dict(token=token), reader)
+
+        inactive = (200, {"active": False})
+        tokens = exchange(scope)
+        access = tokens["access_token"]
+        for value in [
+            tokens["id_token"],
+            tokens["refresh_token"],
+            self.access,
+            exchange("openid")["access_token"],
+        ]:
+            self.assertEqual(inactive, inspect(value))
+        for caller in (None, 0, 1):
+            self.assertEqual(401, inspect(access, caller)[0])
+        self.assertEqual(inactive, inspect(access, 3))
+        self.assertEqual(inactive, self.request("/oauth/introspect", dict(token=access)))
+        self.assertEqual(401, self.request("/oauth/introspect", dict(token=access), 2)[0])
+        self.assertEqual(401, self.request("/scim/v2/Users", client=2)[0])
+        self.assertEqual(403, self.request("/scim/v2/Users", client=0)[0])
+        self.assertEqual(401, self.request("/token", dict(grant_type="refresh_token"), 2)[0])
+        form = dict(grant_type="refresh_token", refresh_token=tokens["refresh_token"])
+        self.assertEqual(400, self.request("/token", dict(form, scope=scope + " extra"))[0])
+        status, fresh = self.request("/token", form)
+        self.assertEqual(200, status)
+        for value in [access, fresh["access_token"]]:
+            status, claims = inspect(value)
+            self.assertEqual(200, status)
+            self.assertGreater(claims.pop("exp"), time.time())
+            self.assertEqual(
+                dict(
+                    active=True,
+                    iss=self.issuer,
+                    sub=self.account,
+                    sid=self.sid,
+                    aud=audience,
+                    client_id=name,
+                    scope=scope,
+                ),
+                claims,
+            )
+        with self.db() as db:
+            db.execute(
+                "UPDATE identity_token SET expires_at=0 WHERE digest=%s", (self.digest(access),)
+            )
+        self.assertEqual(inactive, inspect(access))
+        self.assertEqual(200, self.request("/revoke", dict(token=tokens["refresh_token"]))[0])
+        self.assertEqual(inactive, inspect(fresh["access_token"]))
+        new = exchange(scope)
+        logout = Request(
+            self.issuer + "/logout",
+            data=b"",
+            headers={"Origin": self.issuer, "Cookie": "hqit_idp_sid=" + self.sid},
+        )
+        with urlopen(logout, timeout=5) as response:
+            self.assertEqual(200, response.status)
+        self.assertEqual(inactive, inspect(new["access_token"]))
+        self.assertEqual(
+            400, self.request("/token", dict(form, refresh_token=new["refresh_token"]))[0]
+        )
