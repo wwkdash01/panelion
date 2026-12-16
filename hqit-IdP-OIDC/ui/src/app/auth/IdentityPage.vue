@@ -16,7 +16,7 @@ const text=(zh:string,en:string)=>language.value==='en'?en:zh
 <div class="login-body"><div class="body"><div class="body-buttom">
 <div class="title"><h1>{{consent?text('授权应用','Authorize app'):logout?text('退出登录','Sign out'):tr('登录')}}</h1></div><DisplayPreferences/>
 <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon role="alert"/>
-<form class="user-name" :action="consent?'/oauth/consent':oauthLogin?'/oauth/login':logout?'/end-session':'/login'" method="post" @submit="busy=true">
+<form class="user-name" :action="consent?'/oauth/consent':oauthLogin?'/oauth/login':logout?'/end-session':'/login'" method="post" @formdata="busy=true">
 <input v-for="(value,key) in context.fields" :key="key" type="hidden" :name="String(key)" :value="String(value)"/>
 <input type="hidden" name="csrf" :value="context.csrf"/>
 <div v-if="consent" class="consent-details">
